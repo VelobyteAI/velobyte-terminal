@@ -1,0 +1,4 @@
+#!/bin/sh
+f="$1"
+[ -s "$f" ] || exit 0
+sed -i -e "/^\(pane\|window\|grouped_session\)\tvelo-tab-/d" -e "/^state\t.*velo-tab-/d" "$f"

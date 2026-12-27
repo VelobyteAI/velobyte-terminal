@@ -1,0 +1,415 @@
+#!/bin/bash
+# Runs in every Velobyte Terminal tab: one tab per tmux window on a remote host.
+# Settings come from config.toml; install.sh writes them to velo-term.conf.
+CONF="$HOME/.config/velobyte-terminal/velo-term.conf"
+[ -r "$CONF" ] && . "$CONF"
+HOST="${VELO_TERM_HOST:-$HOST}"
+BUNDLE_ID="${BUNDLE_ID:-ai.velobyte.terminal}"
+APP_MATCH="${APP_NAME:-Velobyte Terminal}.app/Contents/MacOS/ghostty"
+STATE="$HOME/.local/state/velo-term"
+SELF="$HOME/.local/bin/velo-term"
+if [ -z "$HOST" ]; then
+  echo "velo-term: no remote host. Set remote.host in config.toml and run ./install.sh --config-only"
+  read -r
+  exit 1
+fi
+LIVE_OPTS=(-o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=10)
+SSH_OPTS=("${LIVE_OPTS[@]}" -o ControlMaster=auto -o "ControlPath=$STATE/cm-%C" -o ControlPersist=120)
+
+mkdir -p "$STATE/tabs" "$STATE/terms"
+
+remote() {
+  ssh "${SSH_OPTS[@]}" -T "$HOST" "$@" </dev/null
+}
+
+live_tabs() {
+  local f pid
+  for f in "$STATE"/tabs/*; do
+    [ -e "$f" ] || continue
+    pid="${f##*/}"
+    if [ "$pid" != "$$" ] && kill -0 "$pid" 2>/dev/null; then
+      echo "$pid"
+    else
+      [ "$pid" != "$$" ] && rm -f "$f"
+    fi
+  done
+}
+
+adopt() {
+  ssh "${SSH_OPTS[@]}" -T "$HOST" bash -s >/dev/null 2>&1 <<'EOF'
+now=$(date +%s)
+tmux list-windows -a -F '#{window_id} #{session_name}' 2>/dev/null |
+  awk '{ seen[$1] = 1 } $2 !~ /^velo-tab-/ { real[$1] = 1 } END { for (w in seen) if (!real[w]) print w }' | sort -t@ -k2n |
+  while read -r w; do
+    if tmux has-session -t '=velo' 2>/dev/null; then
+      tmux link-window -d -a -s "$w" -t '=velo:'
+    else
+      d=$(tmux new-session -d -s velo -P -F '#{window_id}') || continue
+      tmux link-window -d -a -s "$w" -t '=velo:' && tmux kill-window -t "$d"
+    fi
+  done
+tmux list-sessions -F '#{session_name} #{session_attached} #{session_created} #{session_windows}' 2>/dev/null |
+  awk -v now="$now" '$1 ~ /^velo-tab-/ && $2 == 0 && now - $3 > 60 && $4 == 1 { print $1 }' |
+  while read -r s; do
+    [ "$(tmux display-message -p -t "=$s:" '#{window_linked_sessions}')" -gt 1 ] && tmux kill-session -t "=$s"
+  done
+EOF
+}
+
+# Drop shells that velo-term opened and nobody used, so they don't come back as
+# blank tabs. Only windows marked by new_window, still at a lone home prompt.
+prune_blank() {
+  local gone
+  [ "$DROP_UNUSED_SHELLS" = false ] && return
+  gone="$(ssh "${SSH_OPTS[@]}" -T "$HOST" bash -s 2>/dev/null <<'EOF'
+tmux list-windows -a -F '#{window_id} #{?@velo_new,1,0} #{automatic-rename} #{window_panes} #{history_size} #{pane_current_command} #{pane_pid} #{session_name}' |
+  awk '$2 == 1 && $3 == 1 && $4 == 1 && $5 == 0 && $6 == "bash" && $8 !~ /^velo-tab-/ { print $1, $7 }' |
+  while read -r w pid; do
+    pgrep -P "$pid" >/dev/null && continue
+    text="$(tmux capture-pane -p -t "$w" | sed '/^ *$/d')"
+    [ "$(printf '%s\n' "$text" | wc -l)" = 1 ] || continue
+    printf '%s' "$text" | grep -q '~\$$' || continue
+    # Right after a quit the old view can take a moment to detach.
+    for i in 1 2 3; do
+      tmux list-clients -F '#{window_id}' | grep -qx "$w" || { tmux kill-window -t "$w" && echo "$w"; break; }
+      sleep 0.5
+    done
+  done
+EOF
+)"
+  [ -z "$gone" ] || log "removed unused blank shells: $(echo $gone)"
+}
+
+list_windows() {
+  local raw start same=0
+  raw="$(remote "tmux list-windows -a -F '#{session_name}	#{window_id}	#{automatic-rename}	#{window_name}	#{start_time}' 2>/dev/null")"
+  # Window ids only mean the same thing while the same tmux server is running.
+  start="$(head -n1 <<<"$raw" | cut -f5)"
+  [ -n "$start" ] && [ "$start" = "$(cat "$STATE/server" 2>/dev/null)" ] && same=1
+  echo "$start" >"$STATE/server"
+  awk -F'\t' -v only="$ONLY" '
+      $1 ~ only {
+        # A window someone named shows just that name.
+        t = ($3 == "0") ? $4 : $1 ":" $4
+        if (!($2 in title)) { ids[++n] = $2; title[$2] = t }
+        if ($1 !~ /^velo-tab-/ && !real[$2]++) title[$2] = t
+      }
+      END { for (i = 1; i <= n; i++) print ids[i] "\t" title[ids[i]] }' <<<"$raw" |
+    sort_by_saved_order "$same"
+}
+
+# The order file has "window id, tab title" per tab, in the order they sat in the
+# app. Match by id; after a desktop reboot ids are reassigned, so match by title.
+# Windows not in the file go after, in their usual order.
+sort_by_saved_order() {
+  awk -F'\t' -v order="$STATE/order" -v same="$1" '
+    # "150:claude" and "150:bash" are the same unnamed session.
+    function key(t) { return t ~ /^[^:]+:/ ? substr(t, 1, index(t, ":")) : t }
+    BEGIN {
+      while ((getline line < order) > 0) {
+        k++
+        if (split(line, p, "\t") < 2) { p[2] = p[1]; p[1] = "-" }
+        if (same && p[1] != "-" && !(p[1] in byid)) byid[p[1]] = k
+        if (!(key(p[2]) in pos)) pos[key(p[2])] = k
+      }
+    }
+    { p1 = ($1 in byid) ? byid[$1] : (key($2) in pos) ? pos[key($2)] : k + NR; print p1 "\t" NR "\t" $0 }' |
+    sort -t$'\t' -k1,1n -k2,2n | cut -f3-
+}
+
+# One line per tab, in app order: terminal id, terminals in the tab, tab title.
+app_tabs() {
+  # "tab" means a Ghostty tab inside the tell block, so build the separator here.
+  osascript -e "set sep to character id 9" \
+    -e "with timeout of 3 seconds" \
+    -e "tell application id \"$BUNDLE_ID\"" \
+    -e "set out to {}" \
+    -e "repeat with w in windows" \
+    -e "repeat with i from 1 to (count of tabs of w)" \
+    -e "set t to tab i of w" \
+    -e "set end of out to (id of terminal 1 of t) & sep & (count of terminals of t) & sep & (name of t)" \
+    -e "end repeat" -e "end repeat" \
+    -e "set AppleScript's text item delimiters to linefeed" \
+    -e "return out as text" -e "end tell" -e "end timeout" 2>/dev/null |
+    sed $'s/\t🔔 /\t/' # Ghostty's bell marker, not part of the title
+}
+
+# Copy tab renames to tmux, then record the tab order.
+sync_tabs() {
+  local known tabs pid term last base count name win wins
+  # Read the known tabs first: one that registers during the osascript call
+  # must not be compared with a title from before it registered.
+  known="$(for f in "$STATE"/terms/*; do
+    [ -e "$f" ] || continue
+    if kill -0 "${f##*/}" 2>/dev/null; then
+      printf '%s\t%s\n' "${f##*/}" "$(cat "$f")"
+    else
+      rm -f "$f"
+    fi
+  done)"
+  tabs="$(app_tabs)" || return
+  [ -n "$tabs" ] || return
+  while IFS=$'\t' read -r pid term last base; do
+    [ -n "$term" ] || continue
+    IFS=$'\t' read -r _ count name <<<"$(grep -F "$term" <<<"$tabs")"
+    # In a split tab the title follows the focused split, so it proves nothing.
+    [ "$RENAME_TMUX" != false ] && [ "$count" = 1 ] && [ -n "$name" ] && [ "$name" != "$last" ] || continue
+    case "$name" in velo-attach-*) continue ;; esac
+    rename_window "$pid" "$name" "$base" || continue
+    [ -e "$STATE/terms/$pid" ] && printf '%s\t%s\t%s\n' "$term" "$name" "$base" >"$STATE/terms/$pid"
+  done <<<"$known"
+  # While tabs are still being reopened the app holds a partial order.
+  [ -z "$(find "$STATE/restoring" -mtime -30s 2>/dev/null)" ] || return
+  wins="$(while IFS=$'\t' read -r pid term _; do
+    [ -n "$term" ] && read -r win _ 2>/dev/null <"$STATE/tabs/$pid" && printf '%s\t%s\n' "$term" "$win"
+  done <<<"$known")"
+  awk -F'\t' 'NR == FNR { w[$1] = $2; next } { print (($1 in w) ? w[$1] : "-") "\t" $3 }' \
+    <(printf '%s\n' "$wins") <(printf '%s\n' "$tabs") >"$STATE/order.tmp" && mv "$STATE/order.tmp" "$STATE/order"
+}
+
+# Name the tab's tmux window, and its session too when it is the only window
+# there, so "tmux ls" and "tmux send-keys -t <name>" match what the tab says.
+rename_window() {
+  local win name="$2" base="$3" b64
+  read -r win _ <"$STATE/tabs/$1" || return 1
+  if [ "$name" = "$base" ] && [[ "$name" =~ ^[^:]+:[^:]+$ ]]; then
+    # Title cleared in the app: back to tmux's automatic name.
+    remote "tmux set-option -w -u -t '$win' automatic-rename" && log "unnamed $win"
+    return
+  fi
+  b64="$(printf %s "$name" | base64 | tr -d '\n')"
+  remote "name=\$(echo '$b64' | base64 -d | sed 's/#/##/g')
+    tmux rename-window -t '$win' -- \"\$name\" || exit 1
+    s=\$(tmux list-windows -a -F '#{window_id} #{session_windows} #{session_id} #{session_name}' |
+      awk -v w='$win' '\$1 == w && \$2 == 1 && \$4 !~ /^velo-tab-/ { print \$3; exit }')
+    sname=\$(printf %s \"\$name\" | sed 's/^[@\$=%{+-]*//; s/[.:\/]/_/g')
+    [ -z \"\$s\" ] || [ -z \"\$sname\" ] || tmux rename-session -t \"\$s\" -- \"\$sname\" || true" >/dev/null 2>&1 || return 1
+  log "renamed $win: $name"
+}
+
+# Learn which Ghostty terminal this tab is: show a unique title, find the
+# terminal carrying it, then put the real title back.
+register_term() {
+  local title="$1" marker="velo-attach-$$" term="" i
+  printf '\033]2;%s\007' "$marker"
+  for i in 1 2 3 4 5 6 7 8; do
+    sleep 0.15
+    term="$(osascript -e "with timeout of 2 seconds" \
+      -e "tell application id \"$BUNDLE_ID\"" \
+      -e "repeat with t in terminals" \
+      -e "if name of t is \"$marker\" then return id of t" \
+      -e "end repeat" -e "end tell" -e "end timeout" 2>/dev/null)"
+    [ -n "$term" ] && break
+  done
+  printf '\033]2;%s\007' "$title"
+  if [ -n "$term" ]; then
+    printf '%s\t%s\t%s\n' "$term" "$title" "$title" >"$STATE/terms/$$"
+  else
+    log "could not find own terminal, renames of \"$title\" will not reach tmux"
+  fi
+}
+
+# One background watcher per app run syncs tab names and order every few seconds.
+# If several start at once, the last to write the pid file wins and the rest exit.
+watch_order() {
+  local app="$1" old
+  old="$(cat "$STATE/watcher" 2>/dev/null)"
+  [ -n "$old" ] && [ "$old" != "$$" ] && kill -0 "$old" 2>/dev/null && exit 0
+  echo "$$" >"$STATE/watcher"
+  sleep 1
+  while kill -0 "$app" 2>/dev/null && [ "$(cat "$STATE/watcher" 2>/dev/null)" = "$$" ]; do
+    sync_tabs
+    sleep "${SYNC_SECONDS:-3}"
+  done
+}
+
+start_watcher() {
+  [ -n "$APP_PID" ] || return
+  kill -0 "$(cat "$STATE/watcher" 2>/dev/null)" 2>/dev/null && return
+  perl -e '$SIG{HUP} = $SIG{TERM} = "IGNORE"; my $p = fork; if ($p) { setpgrp($p, $p); exit 0 } exec @ARGV' \
+    "$SELF" watch "$APP_PID" </dev/null >/dev/null 2>&1
+}
+
+new_window() {
+  remote "w=\$(tmux new-session -d -P -F '#{window_id}') && tmux set-option -w -t \"\$w\" @velo_new 1 &&
+    tmux display-message -p -t \"\$w\" '#{window_id}	#{session_name}:#{window_name}'"
+}
+
+open_tabs() {
+  [ -n "$1" ] || return 0
+  osascript - "$SELF" >/dev/null 2>&1 <<EOF
+on run argv
+  set helper to quoted form of item 1 of argv
+  tell application id "$BUNDLE_ID"
+    set w to front window
+    set made to {id of terminal 1 of selected tab of w}
+$(while IFS=$'\t' read -r id title; do
+  [ -n "$id" ] || continue
+  printf '    set cfg to new surface configuration\n'
+  printf '    set command of cfg to helper & " attach %s %s"\n' "$id" "$(printf %q "$title" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+  printf '    set t to new tab in w with configuration cfg\n'
+  printf '    set end of made to id of terminal 1 of t\n'
+done <<<"$1")
+    select tab (tab 1 of w)
+    -- Ghostty puts a new tab beside the selected one, and during launch the
+    -- selection lags, so tabs can land out of order. Check and move them back.
+    repeat 4 times
+      delay 0.7
+      set moved to false
+      repeat with i from 1 to count of made
+        repeat with p from 1 to count of tabs of w
+          if id of terminal 1 of tab p of w is item i of made then
+            if p is not i then
+              perform action ("move_tab:" & (i - p)) on terminal 1 of tab p of w
+              set moved to true
+              delay 0.1
+            end if
+            exit repeat
+          end if
+        end repeat
+      end repeat
+      if not moved then exit repeat
+    end repeat
+  end tell
+end run
+EOF
+}
+
+log() {
+  echo "$(date '+%F %T') [$$] $*" >>"$STATE/log"
+}
+
+attach() {
+  local win="$1" title="$2" rc
+  APP_PID="$(app_pid)"
+  start_watcher
+  echo "$win $APP_PID" >"$STATE/tabs/$$"
+  trap 'on_close "$win"' HUP TERM INT
+  register_term "${title:-$win}"
+  while :; do
+    ssh "${LIVE_OPTS[@]}" -o ControlPath=none -t "$HOST" "
+      tmux list-windows -a -F '#{window_id}' | grep -qx '$win' || exit 3
+      s=velo-tab-\$\$
+      d=\$(tmux new-session -d -s \"\$s\" -P -F '#{window_id}') || exit 1
+      tmux link-window -a -s '$win' -t \"\$d\" && tmux kill-window -t \"\$d\"
+      exec tmux attach-session -t \"\$s\" \\; set-option destroy-unattached on
+    " </dev/tty &
+    SSH_PID=$!
+    wait "$SSH_PID"
+    rc=$?
+    [ "$rc" = 255 ] || break
+    echo "velo-term: lost connection to $HOST, reconnecting..."
+    sleep 2
+  done
+  rm -f "$STATE/tabs/$$" "$STATE/terms/$$"
+  exit 0
+}
+
+on_close() {
+  [ -n "$CLOSING" ] && return
+  CLOSING=1
+  # Ghostty keeps HUPing this process group; ignore it from here on so the
+  # children below (date, perl) can't be killed before the reaper detaches.
+  trap '' HUP TERM INT
+  rm -f "$STATE/tabs/$$" "$STATE/terms/$$"
+  [ -n "$SSH_PID" ] && kill -HUP "$SSH_PID" 2>/dev/null
+  mkdir -p "$STATE/closed"
+  now_ms >"$STATE/closed/$$"
+  log "tab for $1 closed, app pid ${APP_PID:-unknown}"
+  if [ -n "$APP_PID" ]; then
+    perl -e '$SIG{HUP} = $SIG{TERM} = "IGNORE"; my $p = fork; if ($p) { setpgrp($p, $p); exit 0 } exec @ARGV' \
+      "$SELF" reap "$1" "$APP_PID" "$$" </dev/null >/dev/null 2>&1
+  fi
+  exit 0
+}
+
+now_ms() {
+  perl -MTime::HiRes=time -e 'printf "%d\n", time * 1000'
+}
+
+app_pid() {
+  local pid=$$ comm
+  while [ "${pid:-1}" -gt 1 ]; do
+    comm="$(ps -o comm= -p "$pid" 2>/dev/null)"
+    case "$comm" in *"$APP_MATCH") echo "$pid"; return 0 ;; esac
+    pid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')"
+  done
+  return 1
+}
+
+sibling_open() {
+  local f
+  for f in "$STATE"/tabs/*; do
+    [ -e "$f" ] || continue
+    kill -0 "${f##*/}" 2>/dev/null && grep -q " $1\$" "$f" && return 0
+  done
+  return 1
+}
+
+reap() {
+  local win="$1" app="$2" me="$3" mine f t burst=0
+  sleep 1.5
+  mine="$(cat "$STATE/closed/$me" 2>/dev/null)"
+  for f in "$STATE"/closed/*; do
+    [ -e "$f" ] || continue
+    t="$(cat "$f" 2>/dev/null)"
+    case "$t" in ''|*[!0-9]*) rm -f "$f"; continue ;; esac
+    if [ -n "$mine" ] && [ "${f##*/}" != "$me" ]; then
+      # Window close / quit HUPs every tab within milliseconds;
+      # a person clicking x on several tabs is never this fast.
+      [ $((t > mine ? t - mine : mine - t)) -le 400 ] && burst=$((burst + 1))
+    fi
+    [ $(( $(now_ms) - t )) -gt 60000 ] && rm -f "$f"
+  done
+  if [ "$burst" -gt 0 ]; then
+    log "keep $win: $((burst + 1)) tabs closed at once (window close or quit)"
+  elif ! kill -0 "$app" 2>/dev/null; then
+    log "keep $win: app quit"
+  elif ! sibling_open "$app"; then
+    log "keep $win: no other tab still open"
+  elif [ "$CLOSE_KILLS_WINDOW" = false ]; then
+    log "keep $win: close_kills_window is off"
+  else
+    log "kill $win: tab closed on its own"
+    remote "tmux kill-window -t '$win'" >/dev/null 2>&1
+  fi
+}
+
+start() {
+  echo "$$" >"$STATE/tabs/$$"
+  local lock="$STATE/restore.lock" restore=0
+  if mkdir "$lock" 2>/dev/null; then
+    [ -z "$(live_tabs)" ] && restore=1
+    trap 'rmdir "$lock" 2>/dev/null' EXIT
+  fi
+  if [ "$restore" = 1 ]; then
+    printf 'Connecting to %s...\r\n' "$HOST"
+    local windows first rest
+    touch "$STATE/restoring"
+    prune_blank
+    adopt
+    windows="$(list_windows)"
+    if [ -z "$windows" ]; then
+      windows="$(new_window)"
+    fi
+    first="$(head -n1 <<<"$windows")"
+    rest="$(tail -n +2 <<<"$windows")"
+    (open_tabs "$rest"; rm -f "$STATE/restoring") &
+    rmdir "$lock" 2>/dev/null
+    trap - EXIT
+    attach "${first%%	*}" "${first#*	}"
+  else
+    rmdir "$lock" 2>/dev/null
+    trap - EXIT
+    local created
+    created="$(new_window)" || { echo "velo-term: cannot reach $HOST"; read -r; exit 1; }
+    attach "${created%%	*}" "${created#*	}"
+  fi
+}
+
+case "$1" in
+  attach) attach "$2" "$3" ;;
+  reap) reap "$2" "$3" "$4" ;;
+  watch) watch_order "$2" ;;
+  *) start ;;
+esac

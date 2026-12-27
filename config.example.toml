@@ -1,0 +1,46 @@
+# Velobyte Terminal settings. install.sh copies this to config.toml, which git
+# ignores, so your host and preferences never end up in a commit.
+# After editing config.toml, run: ./install.sh --config-only
+
+[remote]
+# Required. A host alias from ~/.ssh/config (or user@host) that you can ssh into
+# without a password prompt, and that has tmux installed.
+host = ""
+# Regex. If set, only tmux sessions whose name matches are opened as tabs.
+only = ""
+
+[tabs]
+# Closing one tab kills its tmux window. Quitting or closing the window never does.
+close_kills_window = true
+# On launch, drop new tabs you never typed in instead of reopening them blank.
+drop_unused_shells = true
+# Renaming a tab renames its tmux window and session.
+rename_tmux = true
+# How often tab names and order are saved, in seconds.
+sync_seconds = 3
+
+[app]
+name = "Velobyte Terminal"
+bundle_id = "ai.velobyte.terminal"
+install_dir = "/Applications"
+# The Ghostty app to copy. Get it from https://ghostty.org
+source_app = "/Applications/Ghostty.app"
+# Optional PNG logo on a light background, used to make the app icon.
+# Needs Pillow (python3 -m pip install pillow). Empty keeps Ghostty's icon.
+icon = ""
+
+[font]
+# Optional font to fetch from the Nerd Fonts releases, for example
+# nerd_font = "OpenDyslexic" and file = "OpenDyslexicMNerdFontMono-Regular.otf"
+nerd_font = ""
+file = ""
+
+[ghostty]
+# Any Ghostty option (https://ghostty.org/docs/config). Use a list to repeat one:
+# font-family = ["JetBrains Mono", "Menlo"]
+confirm-close-surface = "always"
+font-size = 14
+window-padding-x = 8
+window-padding-y = 6
+scrollback-limit = 100000000
+mouse-scroll-multiplier = 1

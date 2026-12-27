@@ -1,0 +1,11 @@
+#!/bin/bash
+# Saves tmux with tmux-resurrect. Run by velo-tmux-autosave.timer instead of
+# tmux-continuum's status-right hook, which forked the tmux server on every
+# status redraw of every attached tab and made scrolling lag.
+exec 9>"${XDG_RUNTIME_DIR:-/tmp}/velo-tmux-autosave.lock"
+flock -n 9 || exit 0
+start=$(tmux display-message -p '#{start_time}' 2>/dev/null) || exit 0
+[ -n "$start" ] || exit 0
+# Leave a fresh server time to restore before its state is saved over.
+[ $(( $(date +%s) - start )) -ge 300 ] || exit 0
+"$HOME/.tmux/plugins/tmux-resurrect/scripts/save.sh" quiet

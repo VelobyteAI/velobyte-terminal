@@ -1,0 +1,8 @@
+[Unit]
+Description=Save tmux sessions with tmux-resurrect
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/velo-tmux-autosave
+Nice=10
+TimeoutStartSec=240
